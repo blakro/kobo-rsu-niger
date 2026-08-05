@@ -1,5 +1,9 @@
 # kobo-rsu-niger
 
+> Voir aussi [`rsu-dedup-django`](https://github.com/blakro/rsu-dedup-django) :
+> la déduplication d'identité de ce dépôt reprise en application Django, avec
+> écran d'arbitrage des paires suspectes.
+
 Chaîne complète de collecte ménage sous **KoBoToolbox**, conçue pour un
 Registre Social Unifié en contexte nigérien : formulaire XLSForm, extraction
 par l'API v2, contrôles qualité quotidiens et déduplication d'identité adaptée
