@@ -20,10 +20,14 @@ Sources d'erreur propres au contexte nigérien, traitées ici :
     distincts — ce qui est parfois légitime, parfois non. Le script signale,
     il ne tranche pas.
 
-Stratégie : normalisation → blocage (commune + initiale phonétique du nom +
-sexe) → comparaison par paires → score pondéré → liste de suspects à arbitrer
-manuellement. Aucune fusion automatique : en protection sociale, une fusion
-erronée exclut un ayant droit.
+Stratégie : normalisation → blocage → comparaison par paires → score pondéré →
+liste de suspects à arbitrer manuellement. Aucune fusion automatique : en
+protection sociale, une fusion erronée exclut un ayant droit.
+
+Deux passes de blocage :
+  1. même commune, même sexe, nom proche à l'oreille ;
+  2. même téléphone ou même pièce d'identité, quelle que soit la commune : un
+     ménage déplacé s'enrôle rarement deux fois au même endroit.
 
 Usage :
     python scripts/dedup_menages.py exports/menages_20260804_1200.csv
@@ -34,6 +38,7 @@ import argparse
 import sys
 import unicodedata
 from difflib import SequenceMatcher
+from itertools import combinations
 from math import asin, cos, radians, sin, sqrt
 from pathlib import Path
 
@@ -45,10 +50,10 @@ RACINE = Path(__file__).resolve().parent.parent
 # ramenée à une racine unique. Liste à enrichir au fil des campagnes.
 RACINES = {
     "mohamed": ["mohammed", "mouhamed", "mahamadou", "mahamane", "mahaman",
-                "muhamad", "mohamad", "hamadou", "amadou", "ahmadou"],
+                "mamadou", "muhamad", "mohamad", "hamadou", "amadou", "ahmadou"],
     "abdou": ["abdoul", "abdul", "abdoulaye", "abdoullaye", "abdulai",
               "abdoulahi", "abdulahi"],
-    "ibrahim": ["ibrahima", "brahim", "ibrahin", "boubacar_ibrahim"],
+    "ibrahim": ["ibrahima", "brahim", "ibrahin"],
     "issoufou": ["isoufou", "yousouf", "youssouf", "yusuf", "issouf"],
     "aissa": ["aicha", "aichatou", "aissatou", "aisha", "haoua"],
     "fatima": ["fati", "fatouma", "fatoumata", "fatimata", "fadima"],
@@ -59,8 +64,18 @@ RACINES = {
     "zeinabou": ["zeinab", "zenabou", "zainab"],
     "moussa": ["mousa", "musa"],
 }
-VARIANTE_VERS_RACINE = {v: r for r, lst in RACINES.items() for v in lst}
-VARIANTE_VERS_RACINE.update({r: r for r in RACINES})
+
+
+def degeminer(mot):
+    """Consonne doublée ramenée à une seule : abdoullaye -> abdoulaye."""
+    return "".join(c for i, c in enumerate(mot)
+                   if i == 0 or c != mot[i - 1] or c in "aeiou")
+
+
+# La table est consultée après suppression des consonnes doublées : ses entrées
+# doivent subir le même traitement, sinon « hassane » n'est jamais retrouvé.
+VARIANTE_VERS_RACINE = {degeminer(v): r for r, lst in RACINES.items()
+                        for v in [r, *lst]}
 
 PARTICULES = {"ag", "ould", "el", "al", "ben", "bin", "dan", "mai", "na"}
 
@@ -79,22 +94,20 @@ def normaliser(nom):
     if pd.isna(nom):
         return ""
     t = sans_accent(nom).lower()
-    for c in "'’`-.":
+    for c in "'’`":  # N'Diaye et Ndiaye sont le même nom
+        t = t.replace(c, "")
+    for c in "-.":
         t = t.replace(c, " ")
     jetons = [j for j in t.split() if j and j not in PARTICULES]
     sortie = []
     for j in jetons:
-        # consonnes géminées : abdoullaye -> abdoulaye
-        degemine = "".join(
-            c for i, c in enumerate(j)
-            if i == 0 or c != j[i - 1] or c in "aeiou"
-        )
-        sortie.append(VARIANTE_VERS_RACINE.get(degemine, degemine))
+        j = degeminer(j)
+        sortie.append(VARIANTE_VERS_RACINE.get(j, j))
     return " ".join(sorted(sortie))
 
 
 def code_phonetique(nom):
-    """Clé de blocage grossière : première consonne + squelette consonantique."""
+    """Clé de blocage grossière : initiale + trois premières consonnes."""
     t = normaliser(nom).replace(" ", "")
     if not t:
         return "___"
@@ -102,8 +115,7 @@ def code_phonetique(nom):
     # sons proches fréquemment confondus à l'oral comme à l'écrit
     table = str.maketrans({"b": "p", "d": "t", "g": "k", "z": "s",
                            "v": "f", "j": "s", "q": "k", "c": "k"})
-    consonnes = "".join(consonnes).translate(table)
-    return (t[0] + consonnes[:3]).ljust(4, "_")
+    return (t[0] + "".join(consonnes[:3])).translate(table).ljust(4, "_")
 
 
 # --------------------------------------------------------------------------
@@ -177,56 +189,74 @@ def scorer(a, b):
     return max(0, min(100, round(score))), motifs
 
 
+def texte(df, colonne):
+    """Colonne en texte, vide là où la question n'a pas de réponse."""
+    if colonne not in df:
+        return pd.Series("", index=df.index)
+    return df[colonne].fillna("").astype(str)
+
+
 def preparer(df):
-    d = df.copy()
-    d["_nom_norm"] = d.get("cm_nom", "").map(normaliser)
-    d["_prenom_norm"] = d.get("cm_prenom", "").map(normaliser)
-    d["_bloc"] = d.get("commune", "").astype(str) + "|" \
-        + d["_nom_norm"].map(code_phonetique) + "|" \
-        + d.get("cm_sexe", "").astype(str)
-    d["_tel"] = d.get("cm_telephone", "").astype(str).str.replace(
-        r"\D", "", regex=True).replace("nan", "")
-    d["_piece"] = d.get("cm_num_piece", "").astype(str).str.upper().str.replace(
-        r"[^A-Z0-9]", "", regex=True).replace("NAN", "")
-    d["_age"] = pd.to_numeric(d.get("cm_age_calc"), errors="coerce").fillna(0)
-    d["_sexe"] = d.get("cm_sexe", "").astype(str)
-    d["_village"] = d.get("village", "").astype(str).map(normaliser)
-    if "gps" in d:
-        coords = d["gps"].astype(str).str.split(" ", expand=True)
-        d["_lat"] = pd.to_numeric(coords.get(0), errors="coerce")
-        d["_lon"] = pd.to_numeric(coords.get(1), errors="coerce")
-    else:
-        d["_lat"] = d["_lon"] = None
+    """Ajoute les colonnes de comparaison. Les fiches sans nom (refus de
+    consentement) sont écartées : il n'y a rien à comparer."""
+    d = df[texte(df, "cm_nom").str.strip() != ""].copy()
+    d["_nom_norm"] = texte(d, "cm_nom").map(normaliser)
+    d["_prenom_norm"] = texte(d, "cm_prenom").map(normaliser)
+    d["_sexe"] = texte(d, "cm_sexe")
+    d["_bloc"] = (texte(d, "commune") + "|" + d["_nom_norm"].map(code_phonetique)
+                  + "|" + d["_sexe"])
+    d["_tel"] = texte(d, "cm_telephone").str.replace(r"\D", "", regex=True)
+    d["_piece"] = texte(d, "cm_num_piece").str.upper().str.replace(
+        r"[^A-Z0-9]", "", regex=True)
+    d["_age"] = pd.to_numeric(texte(d, "cm_age_calc"), errors="coerce").fillna(0)
+    d["_village"] = texte(d, "village").map(normaliser)
+    gps = texte(d, "gps").str.split().str
+    d["_lat"] = pd.to_numeric(gps[0], errors="coerce")
+    d["_lon"] = pd.to_numeric(gps[1], errors="coerce")
     return d
 
 
+# Clé de blocage, et la façon de la nommer dans la liste des suspects.
+PASSES = [("_bloc", "nom et commune"), ("_tel", "téléphone"),
+          ("_piece", "pièce d'identité")]
+
+
 def detecter(df, seuil=55):
+    """Paires suspectes, de la plus forte à la plus faible. Seules les fiches
+    d'un même bloc sont comparées, jamais toutes les fiches entre elles."""
     d = preparer(df)
-    paires = []
-    for bloc, groupe in d.groupby("_bloc"):
-        if len(groupe) < 2:
-            continue
-        enrs = groupe.to_dict("records")
-        for i in range(len(enrs)):
-            for j in range(i + 1, len(enrs)):
-                score, motifs = scorer(enrs[i], enrs[j])
+    fiches = d.to_dict("index")
+    deja_vues, paires = set(), []
+    for cle, passe in PASSES:
+        for valeur, groupe in d.groupby(cle):
+            if not valeur:
+                continue
+            for i, j in combinations(sorted(groupe.index), 2):
+                if (i, j) in deja_vues:
+                    continue
+                deja_vues.add((i, j))
+                a, b = fiches[i], fiches[j]
+                score, motifs = scorer(a, b)
                 if score >= seuil:
                     paires.append({
                         "score": score,
-                        "id_a": enrs[i].get("_id", i),
-                        "id_b": enrs[j].get("_id", j),
-                        "nom_a": f"{enrs[i].get('cm_nom','')} {enrs[i].get('cm_prenom','')}".strip(),
-                        "nom_b": f"{enrs[j].get('cm_nom','')} {enrs[j].get('cm_prenom','')}".strip(),
-                        "commune": enrs[i].get("commune", ""),
-                        "village_a": enrs[i].get("village", ""),
-                        "village_b": enrs[j].get("village", ""),
-                        "agent_a": enrs[i].get("code_enqueteur", ""),
-                        "agent_b": enrs[j].get("code_enqueteur", ""),
+                        "id_a": a.get("_id", i),
+                        "id_b": b.get("_id", j),
+                        "nom_a": f"{a.get('cm_nom', '')} {a.get('cm_prenom', '')}".strip(),
+                        "nom_b": f"{b.get('cm_nom', '')} {b.get('cm_prenom', '')}".strip(),
+                        "commune_a": a.get("commune", ""),
+                        "commune_b": b.get("commune", ""),
+                        "village_a": a.get("village", ""),
+                        "village_b": b.get("village", ""),
+                        "agent_a": a.get("code_enqueteur", ""),
+                        "agent_b": b.get("code_enqueteur", ""),
                         "motifs": " ; ".join(motifs),
-                        "bloc": bloc,
+                        "rapprochees_par": passe,
                     })
-    return pd.DataFrame(paires).sort_values("score", ascending=False) \
-        if paires else pd.DataFrame()
+    if not paires:
+        return pd.DataFrame()
+    return pd.DataFrame(paires).sort_values("score", ascending=False,
+                                            kind="stable", ignore_index=True)
 
 
 # --------------------------------------------------------------------------
@@ -238,35 +268,47 @@ def jeu_demo():
         # doublon franc : même ménage, deux orthographes, deux agents
         {"_id": 1, "cm_nom": "ABDOULLAYE", "cm_prenom": "Mahamadou",
          "cm_sexe": "M", "cm_age_calc": 47, "cm_telephone": "96123456",
-         "cm_num_piece": "NE-2019-4471", "commune": "NE006_09_01",
+         "cm_num_piece": "NE-2019-4471", "commune": "NE006008004",
          "village": "Karma", "gps": "13.6512 1.9284 210 5",
          "code_enqueteur": "ENQ-014"},
         {"_id": 2, "cm_nom": "Abdoulaye", "cm_prenom": "Mohamed",
          "cm_sexe": "M", "cm_age_calc": 49, "cm_telephone": "96123456",
-         "cm_num_piece": "NE20194471", "commune": "NE006_09_01",
+         "cm_num_piece": "NE20194471", "commune": "NE006008004",
          "village": "KARMA", "gps": "13.6513 1.9285 208 4",
          "code_enqueteur": "ENQ-021"},
         # même patronyme, ménages réellement distincts (frères)
         {"_id": 3, "cm_nom": "Abdoulaye", "cm_prenom": "Issoufou",
          "cm_sexe": "M", "cm_age_calc": 31, "cm_telephone": "90887766",
-         "cm_num_piece": "NE-2021-8890", "commune": "NE006_09_01",
+         "cm_num_piece": "NE-2021-8890", "commune": "NE006008004",
          "village": "Karma", "gps": "13.6702 1.9401 205 6",
          "code_enqueteur": "ENQ-014"},
         # ménage polygame : deux épouses déclarées séparément
         {"_id": 4, "cm_nom": "Illa", "cm_prenom": "Fatouma", "cm_sexe": "F",
          "cm_age_calc": 34, "cm_telephone": "89445566", "cm_num_piece": "",
-         "commune": "NE004_08_01", "village": "Guidan Ider",
+         "commune": "NE004008006", "village": "Guidan Ider",
          "gps": "13.4901 7.1122 380 8", "code_enqueteur": "ENQ-007"},
         {"_id": 5, "cm_nom": "ILLA", "cm_prenom": "Fatimata", "cm_sexe": "F",
          "cm_age_calc": 36, "cm_telephone": "89445566", "cm_num_piece": "",
-         "commune": "NE004_08_01", "village": "Guidan Ider",
+         "commune": "NE004008006", "village": "Guidan Ider",
          "gps": "13.4902 7.1123 379 7", "code_enqueteur": "ENQ-009"},
         # homonyme lointain : même nom, autre commune
         {"_id": 6, "cm_nom": "Abdoulaye", "cm_prenom": "Mahamane",
          "cm_sexe": "M", "cm_age_calc": 45, "cm_telephone": "94112233",
-         "cm_num_piece": "NE-2018-1102", "commune": "NE007_08_01",
+         "cm_num_piece": "NE-2018-1102", "commune": "NE007005001",
          "village": "Dan Barto", "gps": "13.0055 8.9987 450 9",
          "code_enqueteur": "ENQ-032"},
+        # ménage déplacé, enrôlé à Bosso puis à Diffa : ni la commune, ni le
+        # village, ni le GPS ne concordent, seul le téléphone fait le lien
+        {"_id": 7, "cm_nom": "Boukar", "cm_prenom": "Zeinabou",
+         "cm_sexe": "F", "cm_age_calc": 38, "cm_telephone": "97334455",
+         "cm_num_piece": "", "commune": "NE002001001",
+         "village": "Bosso", "gps": "13.6990 13.3080 285 8",
+         "code_enqueteur": "ENQ-041"},
+        {"_id": 8, "cm_nom": "BOUKAR", "cm_prenom": "Zénabou",
+         "cm_sexe": "F", "cm_age_calc": 40, "cm_telephone": "97334455",
+         "cm_num_piece": "", "commune": "NE002002002",
+         "village": "Diffa", "gps": "13.3150 12.6110 305 6",
+         "code_enqueteur": "ENQ-046"},
     ])
 
 
@@ -280,7 +322,7 @@ def main():
 
     if args.demo:
         df = jeu_demo()
-        print("Jeu d'essai : 6 ménages fictifs.\n")
+        print(f"Jeu d'essai : {len(df)} ménages fictifs.\n")
     elif args.fichier:
         df = pd.read_csv(args.fichier, dtype=str)
     else:
@@ -295,7 +337,8 @@ def main():
     for _, r in suspects.iterrows():
         print(f"  [{r['score']:>3}] {r['nom_a']}  ↔  {r['nom_b']}")
         print(f"        {r['village_a']} / {r['village_b']} — "
-              f"agents {r['agent_a']} et {r['agent_b']}")
+              f"agents {r['agent_a']} et {r['agent_b']} — "
+              f"rapprochées par : {r['rapprochees_par']}")
         print(f"        {r['motifs']}\n")
 
     chemin = RACINE / args.sortie

@@ -1,0 +1,10 @@
+# Exports KoBo : données personnelles des ménages, jamais dans le dépôt
+exports/
+*.sqlite
+.env
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
