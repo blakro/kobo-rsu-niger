@@ -5,15 +5,18 @@ Génère le XLSForm d'enrôlement ménage RSU / Niger.
 
 Sortie : form/rsu_menage_niger.xlsx  (feuilles survey, choices, settings)
 
-Le référentiel administratif (régions / départements) est écrit dans la feuille
-`choices`. Les 266 communes sont servies par un fichier média externe
-(data/communes.csv) via select_one_from_file — voir scripts/build_communes.py.
+Les régions et les départements sont écrits dans la feuille `choices` à partir
+de data/referentiel_administratif.csv. Les 266 communes sont servies par un
+fichier média externe (data/communes.csv) via select_one_from_file — voir
+scripts/build_communes.py.
 """
 
 from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
+
+from referentiel import departements, lire_referentiel, regions
 
 RACINE = Path(__file__).resolve().parent.parent
 SORTIE = RACINE / "form" / "rsu_menage_niger.xlsx"
@@ -27,7 +30,7 @@ COLS_SURVEY = [
     "choice_filter", "repeat_count", "default", "read_only",
 ]
 
-COLS_CHOICES = ["list_name", "name", f"label::{LG}", "region", "departement"]
+COLS_CHOICES = ["list_name", "name", f"label::{LG}", "region"]
 
 
 def q(type_, name, label, hint="", required="", req_msg="", relevant="",
@@ -40,44 +43,7 @@ def q(type_, name, label, hint="", required="", req_msg="", relevant="",
 
 
 # ---------------------------------------------------------------------------
-# 1. RÉFÉRENTIEL ADMINISTRATIF
-#    8 régions, 63 départements (découpage issu de la loi de 2011).
-#    À revalider contre le référentiel officiel INS avant tout usage réel.
-# ---------------------------------------------------------------------------
-
-REGIONS = [
-    ("NE001", "Agadez"), ("NE002", "Diffa"), ("NE003", "Dosso"),
-    ("NE004", "Maradi"), ("NE005", "Tahoua"), ("NE006", "Tillabéri"),
-    ("NE007", "Zinder"), ("NE008", "Niamey"),
-]
-
-DEPARTEMENTS = {
-    "NE001": ["Agadez", "Aderbissinat", "Arlit", "Bilma", "Iférouane",
-              "Ingall", "Tchirozérine"],
-    "NE002": ["Diffa", "Bosso", "Goudoumaria", "Maïné-Soroa", "N'Guigmi",
-              "N'Gourti"],
-    "NE003": ["Dosso", "Boboye", "Dioundiou", "Dogondoutchi", "Falmey",
-              "Gaya", "Loga", "Tibiri"],
-    "NE004": ["Maradi", "Aguié", "Bermo", "Dakoro", "Gazaoua",
-              "Guidan Roumdji", "Madarounfa", "Mayahi", "Tessaoua"],
-    "NE005": ["Tahoua", "Abalak", "Bagaroua", "Birni N'Konni", "Bouza",
-              "Illéla", "Keita", "Madaoua", "Malbaza", "Tassara",
-              "Tchintabaraden", "Tillia"],
-    "NE006": ["Tillabéri", "Abala", "Ayérou", "Balleyara", "Banibangou",
-              "Bankilaré", "Filingué", "Gothèye", "Kollo", "Ouallam",
-              "Say", "Téra", "Torodi"],
-    "NE007": ["Zinder", "Belbedji", "Damagaram Takaya", "Dungass", "Gouré",
-              "Kantché", "Magaria", "Mirriah", "Takeita", "Tanout", "Tesker"],
-    "NE008": ["Niamey I", "Niamey II", "Niamey III", "Niamey IV", "Niamey V"],
-}
-
-
-def code_dep(code_region, index):
-    return f"{code_region}_{index:02d}"
-
-
-# ---------------------------------------------------------------------------
-# 2. LISTES DE CHOIX
+# 1. LISTES DE CHOIX
 # ---------------------------------------------------------------------------
 
 CHOIX = {
@@ -261,21 +227,29 @@ CHOIX = {
 }
 
 
+def sauf_aucun(choix):
+    """Interdit de cocher « aucun(e) » en même temps qu'une autre réponse."""
+    return {
+        "constraint": f"not(selected(., '{choix}')) or count-selected(.) = 1",
+        "cons_msg": "« Aucun(e) » ne peut pas être coché avec une autre réponse.",
+    }
+
+
 def lignes_choices():
     lignes = []
     for lst, items in CHOIX.items():
         for name, label in items:
-            lignes.append([lst, name, label, "", ""])
-    for code_r, nom_r in REGIONS:
-        lignes.append(["region", code_r, nom_r, "", ""])
-    for code_r, _ in REGIONS:
-        for i, nom_d in enumerate(DEPARTEMENTS[code_r], start=1):
-            lignes.append(["departement", code_dep(code_r, i), nom_d, code_r, ""])
+            lignes.append([lst, name, label, ""])
+    referentiel = lire_referentiel()
+    for code_r, nom_r in regions(referentiel):
+        lignes.append(["region", code_r, nom_r, ""])
+    for code_d, nom_d, code_r in departements(referentiel):
+        lignes.append(["departement", code_d, nom_d, code_r])
     return lignes
 
 
 # ---------------------------------------------------------------------------
-# 3. QUESTIONNAIRE
+# 2. QUESTIONNAIRE
 # ---------------------------------------------------------------------------
 
 def lignes_survey():
@@ -323,8 +297,10 @@ def lignes_survey():
     s += [
         q("select_one region", "region", "Région", required="yes",
           appearance="minimal"),
-        q("select_one departement", "departement", "Département", required="yes",
-          appearance="minimal", choice_filter="region=${region}"),
+        q("select_one departement", "departement", "Département ou ville",
+          required="yes", appearance="minimal", choice_filter="region=${region}",
+          hint="Niamey, Maradi, Tahoua et Zinder : choisir « Ville de … » pour "
+               "un arrondissement communal"),
         q("select_one_from_file communes.csv", "commune", "Commune",
           required="yes", appearance="minimal",
           choice_filter="departement=${departement}",
@@ -431,15 +407,26 @@ def lignes_survey():
           relevant="${m_age} >= 15"),
         q("select_multiple handicap", "m_handicap",
           "Difficultés fonctionnelles déclarées",
-          hint="Questions courtes du Washington Group",
-          appearance="minimal"),
+          hint="Domaines du questionnaire court du Washington Group, sans "
+               "l'échelle de gravité",
+          appearance="minimal", **sauf_aucun("aucun")),
         q("select_one oui_non", "m_chronique",
           "Souffre d'une maladie chronique ou invalidante ?"),
         q("select_one oui_non", "m_enceinte", "Est enceinte ou allaitante ?",
           relevant="${m_sexe} = 'F' and ${m_age} >= 12 and ${m_age} <= 55"),
-        q("integer", "m_pb", "Périmètre brachial (mm)",
-          hint="Mesurer au bras gauche, à mi-hauteur, bras relâché",
+        q("integer", "m_age_mois", "Âge en mois",
+          hint="Compter à partir du carnet de santé ou d'un calendrier "
+               "d'événements locaux",
           relevant="${m_age} < 5", required="yes",
+          constraint=". >= ${m_age} * 12 and . < (${m_age} + 1) * 12",
+          cons_msg="L'âge en mois ne correspond pas à l'âge en années saisi "
+                   "plus haut."),
+        # le seuil de 115 mm vaut de 6 à 59 mois : un nourrisson de 2 mois en
+        # bonne santé est souvent en dessous
+        q("integer", "m_pb", "Périmètre brachial (mm)",
+          hint="Enfants de 6 à 59 mois. Mesurer au bras gauche, à mi-hauteur, "
+               "bras relâché",
+          relevant="${m_age} < 5 and ${m_age_mois} >= 6", required="yes",
           constraint=". >= 60 and . <= 250",
           cons_msg="Valeur attendue entre 60 et 250 mm. Reprendre la mesure."),
         q("select_one oui_non", "m_oedemes", "Œdèmes bilatéraux prenant le godet ?",
@@ -448,8 +435,8 @@ def lignes_survey():
         # les prédicats du type count(${membres}[...]) ne sont pas portables
         # entre Enketo (web) et ODK Collect (terrain).
         q("calculate", "m_mas", "",
-          calculation="if(${m_age} < 5 and (${m_pb} < 115 or "
-                      "${m_oedemes} = '1'), 1, 0)"),
+          calculation="if(${m_age} < 5 and ((${m_age_mois} >= 6 and "
+                      "${m_pb} < 115) or ${m_oedemes} = '1'), 1, 0)"),
         q("calculate", "m_est_enfant5", "", calculation="if(${m_age} < 5, 1, 0)"),
         q("calculate", "m_est_scolarisable", "",
           calculation="if(${m_age} >= 6 and ${m_age} <= 17, 1, 0)"),
@@ -543,7 +530,7 @@ def lignes_survey():
         q("select_multiple biens", "biens_possedes",
           "Biens durables possédés par le ménage",
           hint="Cocher tout ce qui fonctionne actuellement",
-          required="yes", appearance="minimal"),
+          required="yes", appearance="minimal", **sauf_aucun("aucun")),
         q("select_one oui_non", "terre_agricole",
           "Le ménage exploite-t-il une terre agricole ?", required="yes"),
         q("decimal", "superficie", "Superficie exploitée (hectares)",
@@ -601,7 +588,7 @@ def lignes_survey():
           constraint=". >= 0 and . <= 8", cons_msg="Valeur entre 0 et 8."),
         q("select_multiple strategie_survie", "strategies",
           "Stratégies d'adaptation appliquées les 7 derniers jours",
-          required="yes", appearance="minimal"),
+          required="yes", appearance="minimal", **sauf_aucun("aucune")),
         q("select_one oui_non", "dette_alimentaire",
           "Le ménage a-t-il contracté une dette pour se nourrir depuis le début "
           "de la soudure ?", required="yes"),
@@ -691,7 +678,7 @@ def lignes_survey():
 
 
 # ---------------------------------------------------------------------------
-# 4. ÉCRITURE DU CLASSEUR
+# 3. ÉCRITURE DU CLASSEUR
 # ---------------------------------------------------------------------------
 
 def ecrire():
@@ -723,12 +710,12 @@ def ecrire():
 
     feuille("survey", COLS_SURVEY, lignes_survey(),
             [26, 24, 60, 42, 10, 24, 34, 34, 40, 16, 60, 26, 16, 10, 10])
-    feuille("choices", COLS_CHOICES, lignes_choices(), [24, 22, 46, 12, 14])
+    feuille("choices", COLS_CHOICES, lignes_choices(), [24, 22, 46, 12])
     feuille("settings",
             ["form_title", "form_id", "version", "default_language",
              "style", "instance_name"],
             [["Enrôlement ménage — Registre Social Unifié (Niger)",
-              "rsu_menage_niger", "2026080401", LG, "pages",
+              "rsu_menage_niger", "2026122401", LG, "pages",
               "concat(${cm_nom}, ' ', ${cm_prenom}, ' — ', ${village})"]],
             [52, 24, 14, 20, 14, 52])
 
